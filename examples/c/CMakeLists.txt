@@ -87,7 +87,7 @@ foreach(app ${apps})
 
   add_executable(${app_stem} ${app_stem}.c)
   target_link_libraries(${app_stem} ${app_stem}_skel)
-  if(${app_stem} STREQUAL profile)
+  if(${app_stem} STREQUAL profile OR ${app_stem} STREQUAL ulockstat)
     target_include_directories(${app_stem} PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/../../blazesym/capi/include)
     target_link_libraries(${app_stem}
