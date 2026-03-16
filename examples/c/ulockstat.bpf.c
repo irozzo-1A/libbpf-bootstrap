@@ -235,3 +235,195 @@ int probe_mutex_init(struct pt_regs *ctx)
     bpf_map_update_elem(&init_stacks, &mutex_addr, &stack_id, BPF_ANY);
     return 0;
 }
+
+// --- pthread_rwlock_* probes (std::shared_mutex on Linux) ---
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __type(key, u32);
+    __type(value, u64);
+    __uint(max_entries, 64);
+} rwlock_read_wait_hist SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __type(key, u32);
+    __type(value, u64);
+    __uint(max_entries, 64);
+} rwlock_write_wait_hist SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __type(key, u32);
+    __type(value, u64);
+    __uint(max_entries, 64);
+} rwlock_hold_hist SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, struct thread_mutex_key_t);
+    __type(value, struct thread_mutex_val_t);
+    __uint(max_entries, 10000);
+} rwlocks SEC(".maps");
+
+SEC("uprobe")
+int probe_rwlock_rdlock(struct pt_regs *ctx)
+{
+    u64 now = bpf_ktime_get_ns();
+    u32 pid = bpf_get_current_pid_tgid();
+    struct mutex_timestamp_t val = {};
+    val.mtx = PT_REGS_PARM1(ctx);
+    val.timestamp = now;
+    bpf_map_update_elem(&lock_start, &pid, &val, BPF_ANY);
+    return 0;
+}
+
+SEC("uretprobe")
+int probe_rwlock_rdlock_return(struct pt_regs *ctx)
+{
+    u64 now = bpf_ktime_get_ns();
+    u32 pid = bpf_get_current_pid_tgid();
+    struct mutex_timestamp_t *entry = bpf_map_lookup_elem(&lock_start, &pid);
+    if (entry == 0)
+        return 0;
+
+    u64 wait_time = now - entry->timestamp;
+    int stack_id = bpf_get_stackid(ctx, &stacks, BPF_F_REUSE_STACKID | BPF_F_USER_STACK);
+
+    if (PT_REGS_RC(ctx) == 0) {
+        struct mutex_lock_time_key_t key = {};
+        key.mtx = entry->mtx;
+        key.tid = pid;
+        struct mutex_lock_time_val_t val = {};
+        val.timestamp = now;
+        val.stack_id = stack_id;
+        bpf_map_update_elem(&lock_end, &key, &val, BPF_ANY);
+    }
+
+    struct thread_mutex_key_t tm_key = {};
+    tm_key.mtx = entry->mtx;
+    tm_key.tid = pid;
+    tm_key.lock_stack_id = stack_id;
+    struct thread_mutex_val_t *existing_tm_val, new_tm_val = {};
+
+    existing_tm_val = bpf_map_lookup_elem(&rwlocks, &tm_key);
+    if (existing_tm_val) {
+        existing_tm_val->wait_time_ns += wait_time;
+        if (PT_REGS_RC(ctx) == 0)
+            existing_tm_val->enter_count += 1;
+    } else {
+        new_tm_val.wait_time_ns = wait_time;
+        new_tm_val.lock_time_ns = 0;
+        new_tm_val.enter_count = (PT_REGS_RC(ctx) == 0) ? 1 : 0;
+        bpf_map_update_elem(&rwlocks, &tm_key, &new_tm_val, BPF_NOEXIST);
+    }
+
+    u32 slot = bpf_log2(wait_time / 1000);
+    if (slot < 64) {
+        u64 *count = bpf_map_lookup_elem(&rwlock_read_wait_hist, &slot);
+        if (count)
+            (*count)++;
+    }
+
+    bpf_map_delete_elem(&lock_start, &pid);
+    return 0;
+}
+
+SEC("uprobe")
+int probe_rwlock_wrlock(struct pt_regs *ctx)
+{
+    u64 now = bpf_ktime_get_ns();
+    u32 pid = bpf_get_current_pid_tgid();
+    struct mutex_timestamp_t val = {};
+    val.mtx = PT_REGS_PARM1(ctx);
+    val.timestamp = now;
+    bpf_map_update_elem(&lock_start, &pid, &val, BPF_ANY);
+    return 0;
+}
+
+SEC("uretprobe")
+int probe_rwlock_wrlock_return(struct pt_regs *ctx)
+{
+    u64 now = bpf_ktime_get_ns();
+    u32 pid = bpf_get_current_pid_tgid();
+    struct mutex_timestamp_t *entry = bpf_map_lookup_elem(&lock_start, &pid);
+    if (entry == 0)
+        return 0;
+
+    u64 wait_time = now - entry->timestamp;
+    int stack_id = bpf_get_stackid(ctx, &stacks, BPF_F_REUSE_STACKID | BPF_F_USER_STACK);
+
+    if (PT_REGS_RC(ctx) == 0) {
+        struct mutex_lock_time_key_t key = {};
+        key.mtx = entry->mtx;
+        key.tid = pid;
+        struct mutex_lock_time_val_t val = {};
+        val.timestamp = now;
+        val.stack_id = stack_id;
+        bpf_map_update_elem(&lock_end, &key, &val, BPF_ANY);
+    }
+
+    struct thread_mutex_key_t tm_key = {};
+    tm_key.mtx = entry->mtx;
+    tm_key.tid = pid;
+    tm_key.lock_stack_id = stack_id;
+    struct thread_mutex_val_t *existing_tm_val, new_tm_val = {};
+
+    existing_tm_val = bpf_map_lookup_elem(&rwlocks, &tm_key);
+    if (existing_tm_val) {
+        existing_tm_val->wait_time_ns += wait_time;
+        if (PT_REGS_RC(ctx) == 0)
+            existing_tm_val->enter_count += 1;
+    } else {
+        new_tm_val.wait_time_ns = wait_time;
+        new_tm_val.lock_time_ns = 0;
+        new_tm_val.enter_count = (PT_REGS_RC(ctx) == 0) ? 1 : 0;
+        bpf_map_update_elem(&rwlocks, &tm_key, &new_tm_val, BPF_NOEXIST);
+    }
+
+    u32 slot = bpf_log2(wait_time / 1000);
+    if (slot < 64) {
+        u64 *count = bpf_map_lookup_elem(&rwlock_write_wait_hist, &slot);
+        if (count)
+            (*count)++;
+    }
+
+    bpf_map_delete_elem(&lock_start, &pid);
+    return 0;
+}
+
+SEC("uprobe")
+int probe_rwlock_unlock(struct pt_regs *ctx)
+{
+    u64 now = bpf_ktime_get_ns();
+    u64 mtx = PT_REGS_PARM1(ctx);
+    u32 pid = bpf_get_current_pid_tgid();
+
+    struct mutex_lock_time_key_t lock_key = {};
+    lock_key.mtx = mtx;
+    lock_key.tid = pid;
+    struct mutex_lock_time_val_t *lock_val = bpf_map_lookup_elem(&lock_end, &lock_key);
+    if (lock_val == 0)
+        return 0;
+
+    u64 hold_time = now - lock_val->timestamp;
+
+    struct thread_mutex_key_t tm_key = {};
+    tm_key.mtx = mtx;
+    tm_key.tid = pid;
+    tm_key.lock_stack_id = lock_val->stack_id;
+    struct thread_mutex_val_t *existing_tm_val = bpf_map_lookup_elem(&rwlocks, &tm_key);
+    if (existing_tm_val == 0)
+        return 0;
+    existing_tm_val->lock_time_ns += hold_time;
+
+    u32 slot = bpf_log2(hold_time / 1000);
+    if (slot < 64) {
+        u64 *count = bpf_map_lookup_elem(&rwlock_hold_hist, &slot);
+        if (count)
+            (*count)++;
+    }
+
+    bpf_map_delete_elem(&lock_end, &lock_key);
+    return 0;
+}

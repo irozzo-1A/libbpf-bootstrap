@@ -311,6 +311,36 @@ static void print_stats(struct ulockstat_bpf *skel, pid_t target_pid)
 	/* Print histograms */
 	print_histogram("Mutex Wait Time Histogram", bpf_map__fd(skel->maps.mutex_wait_hist), 64);
 	print_histogram("Mutex Hold Time Histogram", bpf_map__fd(skel->maps.mutex_lock_hist), 64);
+
+	/* Print rwlock statistics */
+	printf("\n=== RWLock Statistics (PID: %d) ===\n", target_pid);
+	printf("\nThread RWLock Statistics:\n");
+	memset(&lock_key, 0, sizeof(lock_key));
+	while (bpf_map_get_next_key(bpf_map__fd(skel->maps.rwlocks), &lock_key, &lock_key_next) == 0 && !exiting) {
+		struct thread_mutex_val_t lock_val;
+
+		if (bpf_map_lookup_elem(bpf_map__fd(skel->maps.rwlocks), &lock_key_next, &lock_val) == 0) {
+			printf("thread %u\n", lock_key_next.tid);
+
+			char mutex_desc[64];
+			snprintf(mutex_desc, sizeof(mutex_desc), "#%d", lock_key_next.lock_stack_id);
+
+			printf("\trwlock %s (addr %llx) ::: wait time %.2fus ::: hold time %.2fus ::: enter count %llu\n",
+			       mutex_desc,
+			       lock_key_next.mtx,
+			       lock_val.wait_time_ns / 1000.0,
+			       lock_val.lock_time_ns / 1000.0,
+			       lock_val.enter_count);
+
+			print_stack_trace(bpf_map__fd(skel->maps.stacks), lock_key_next.lock_stack_id, target_pid);
+			printf("\n");
+		}
+		memcpy(&lock_key, &lock_key_next, sizeof(lock_key));
+	}
+
+	print_histogram("RWLock Read Wait Time Histogram", bpf_map__fd(skel->maps.rwlock_read_wait_hist), 64);
+	print_histogram("RWLock Write Wait Time Histogram", bpf_map__fd(skel->maps.rwlock_write_wait_hist), 64);
+	print_histogram("RWLock Hold Time Histogram", bpf_map__fd(skel->maps.rwlock_hold_hist), 64);
 }
 
 /* Attach uprobes to pthread functions */
@@ -385,6 +415,83 @@ static int attach_uprobes(struct ulockstat_bpf *skel, pid_t target_pid)
 		}
 	}
 
+	/* --- pthread_rwlock_* probes --- */
+
+	uprobe_opts.func_name = "pthread_rwlock_rdlock";
+	uprobe_opts.retprobe = false;
+	skel->links.probe_rwlock_rdlock = bpf_program__attach_uprobe_opts(
+		skel->progs.probe_rwlock_rdlock, target_pid, "libpthread.so.0",
+		0, &uprobe_opts);
+	if (!skel->links.probe_rwlock_rdlock) {
+		skel->links.probe_rwlock_rdlock = bpf_program__attach_uprobe_opts(
+			skel->progs.probe_rwlock_rdlock, target_pid, "libc.so.6",
+			0, &uprobe_opts);
+		if (!skel->links.probe_rwlock_rdlock) {
+			fprintf(stderr, "Failed to attach uprobe for pthread_rwlock_rdlock\n");
+			err = -1;
+		}
+	}
+
+	uprobe_opts.func_name = "pthread_rwlock_rdlock";
+	uprobe_opts.retprobe = true;
+	skel->links.probe_rwlock_rdlock_return = bpf_program__attach_uprobe_opts(
+		skel->progs.probe_rwlock_rdlock_return, target_pid, "libpthread.so.0",
+		0, &uprobe_opts);
+	if (!skel->links.probe_rwlock_rdlock_return) {
+		skel->links.probe_rwlock_rdlock_return = bpf_program__attach_uprobe_opts(
+			skel->progs.probe_rwlock_rdlock_return, target_pid, "libc.so.6",
+			0, &uprobe_opts);
+		if (!skel->links.probe_rwlock_rdlock_return) {
+			fprintf(stderr, "Failed to attach uretprobe for pthread_rwlock_rdlock\n");
+			err = -1;
+		}
+	}
+
+	uprobe_opts.func_name = "pthread_rwlock_wrlock";
+	uprobe_opts.retprobe = false;
+	skel->links.probe_rwlock_wrlock = bpf_program__attach_uprobe_opts(
+		skel->progs.probe_rwlock_wrlock, target_pid, "libpthread.so.0",
+		0, &uprobe_opts);
+	if (!skel->links.probe_rwlock_wrlock) {
+		skel->links.probe_rwlock_wrlock = bpf_program__attach_uprobe_opts(
+			skel->progs.probe_rwlock_wrlock, target_pid, "libc.so.6",
+			0, &uprobe_opts);
+		if (!skel->links.probe_rwlock_wrlock) {
+			fprintf(stderr, "Failed to attach uprobe for pthread_rwlock_wrlock\n");
+			err = -1;
+		}
+	}
+
+	uprobe_opts.func_name = "pthread_rwlock_wrlock";
+	uprobe_opts.retprobe = true;
+	skel->links.probe_rwlock_wrlock_return = bpf_program__attach_uprobe_opts(
+		skel->progs.probe_rwlock_wrlock_return, target_pid, "libpthread.so.0",
+		0, &uprobe_opts);
+	if (!skel->links.probe_rwlock_wrlock_return) {
+		skel->links.probe_rwlock_wrlock_return = bpf_program__attach_uprobe_opts(
+			skel->progs.probe_rwlock_wrlock_return, target_pid, "libc.so.6",
+			0, &uprobe_opts);
+		if (!skel->links.probe_rwlock_wrlock_return) {
+			fprintf(stderr, "Failed to attach uretprobe for pthread_rwlock_wrlock\n");
+			err = -1;
+		}
+	}
+
+	uprobe_opts.func_name = "pthread_rwlock_unlock";
+	uprobe_opts.retprobe = false;
+	skel->links.probe_rwlock_unlock = bpf_program__attach_uprobe_opts(
+		skel->progs.probe_rwlock_unlock, target_pid, "libpthread.so.0",
+		0, &uprobe_opts);
+	if (!skel->links.probe_rwlock_unlock) {
+		skel->links.probe_rwlock_unlock = bpf_program__attach_uprobe_opts(
+			skel->progs.probe_rwlock_unlock, target_pid, "libc.so.6",
+			0, &uprobe_opts);
+		if (!skel->links.probe_rwlock_unlock) {
+			fprintf(stderr, "Failed to attach uprobe for pthread_rwlock_unlock\n");
+			err = -1;
+		}
+	}
+
 	return err;
 }
 
@@ -443,7 +550,7 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
-	printf("Successfully attached to PID %d. Collecting mutex statistics...\n", env.target_pid);
+	printf("Successfully attached to PID %d. Collecting mutex + rwlock statistics...\n", env.target_pid);
 	printf("Press Ctrl-C to stop.\n\n");
 
 	/* Main loop - print statistics periodically */
